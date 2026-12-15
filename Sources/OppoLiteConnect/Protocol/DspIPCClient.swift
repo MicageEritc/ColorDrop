@@ -1000,15 +1000,28 @@ public final class DspIPCClient: @unchecked Sendable {
         )
     }
 
-    public func getConnectedRemoteDevice(fallbackLocalIP: String = "192.168.31.1") async -> (device: OppoDevice, localIP: String)? {
-        guard isDaemonAvailable else { return nil }
+    public enum RemoteDeviceQueryResult {
+        case connected(device: OppoDevice, localIP: String)
+        case notConnected
+        case ipcError
+    }
+
+    /// Distinguishes an explicit daemon "not connected" response from transient UDS/IPC timeouts
+    /// so brief Mac wake or daemon load spikes never falsely tear down an active session.
+    public func queryConnectedRemoteDeviceStatus(fallbackLocalIP: String = "192.168.31.1") async -> RemoteDeviceQueryResult {
+        guard isDaemonAvailable else { return .ipcError }
         let uri = buildIpcUri(path: "/get_remote_device", scope: 1, params: nil)
         guard let resp = try? await request(path: uri, timeoutMs: 2500),
-              let status = resp["status"] as? Int, (status == 0 || status == 200),
-              let dataStr = resp["data"] as? String,
+              let status = resp["status"] as? Int else {
+            return .ipcError
+        }
+        guard status == 0 || status == 200 else {
+            return .notConnected
+        }
+        guard let dataStr = resp["data"] as? String,
               let data = dataStr.data(using: .utf8),
               let devJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+            return .notConnected
         }
         let deviceId = (devJson["device_id"] as? String) ?? ""
         let deviceName = (devJson["device_name"] as? String) ?? "OPPO / 一加手机"
@@ -1020,7 +1033,7 @@ public final class DspIPCClient: @unchecked Sendable {
         let ipParts = unmaskedLan.split(separator: ":")
         let ip = ipParts.first.map(String.init) ?? unmaskedLan
         let port = ipParts.count > 1 ? (Int(ipParts[1]) ?? 10152) : 10152
-        guard !ip.isEmpty, !deviceId.isEmpty else { return nil }
+        guard !ip.isEmpty, !deviceId.isEmpty else { return .notConnected }
         let dev = OppoDevice(
             deviceId: deviceId,
             deviceName: deviceName,
@@ -1031,7 +1044,16 @@ public final class DspIPCClient: @unchecked Sendable {
             isSameAccount: (devJson["is_same_account"] as? Bool) ?? false,
             discoverySource: .dspDaemon
         )
-        return (dev, unmaskedLocalIp)
+        return .connected(device: dev, localIP: unmaskedLocalIp)
+    }
+
+    public func getConnectedRemoteDevice(fallbackLocalIP: String = "192.168.31.1") async -> (device: OppoDevice, localIP: String)? {
+        switch await queryConnectedRemoteDeviceStatus(fallbackLocalIP: fallbackLocalIP) {
+        case .connected(let dev, let localIP):
+            return (dev, localIP)
+        case .notConnected, .ipcError:
+            return nil
+        }
     }
 
     public func requestConnection(to device: OppoDevice) async throws -> [String: Any] {

@@ -1747,7 +1747,7 @@ public struct MainConnectView: View {
                 Text("设置")
                     .font(.system(size: 15, weight: .semibold))
                 Spacer()
-                Text("ColorDrop v1.1.2")
+                Text("ColorDrop v1.2.0")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }

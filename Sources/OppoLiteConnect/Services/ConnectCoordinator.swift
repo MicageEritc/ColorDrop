@@ -197,6 +197,8 @@ public final class ConnectCoordinator: ObservableObject {
     private var isDaemonInitialized = false
     private var isRecoveringDaemon = false
     private var lastAutoConnectAttemptByDevice: [String: Date] = [:]
+    private var consecutiveInteractFailuresByDevice: [String: Int] = [:]
+    private var autoReconnectPausedDeviceIds: Set<String> = []
     private var lastHandshakeTime: Date = .distantPast
     private var directoryRequestStartTime: Date?
     private var uploadTargetDirByTaskId: [String: String] = [:]
@@ -265,7 +267,7 @@ public final class ConnectCoordinator: ObservableObject {
             deviceId: discovery.localDeviceId
         )
 
-        logger.log("ColorDrop v1.1.2 启动完成 | 本机IP: \(localIP) | Wi-Fi: \(currentSSID) | 已保存配对设备数: \(pairedDeviceIds.count) | 手动断开标记: \(userManuallyDisconnected)", category: "Lifecycle")
+        logger.log("ColorDrop v1.2.0 启动完成 | 本机IP: \(localIP) | Wi-Fi: \(currentSSID) | 已保存配对设备数: \(pairedDeviceIds.count) | 手动断开标记: \(userManuallyDisconnected)", category: "Lifecycle")
         setupCallbacks()
         startServices()
     }
@@ -554,7 +556,7 @@ public final class ConnectCoordinator: ObservableObject {
             connectedDevice?.osVersionName = osName
             if !resolution.isEmpty { connectedDevice?.screenResolution = resolution }
             let modelSuffix = model.isEmpty ? "" : " · \(model)"
-            connectedDevice?.systemVersion = "\(osName)\(modelSuffix) · ColorDrop v1.1.2"
+            connectedDevice?.systemVersion = "\(osName)\(modelSuffix) · ColorDrop v1.2.0"
         }
     }
 
@@ -592,6 +594,7 @@ public final class ConnectCoordinator: ObservableObject {
     private func shouldAutoConnect(to device: OppoDevice) -> Bool {
         guard autoConnectOnSameWiFi && !userManuallyDisconnected else { return false }
         guard !isDeviceIgnored(device) else { return false }
+        guard !autoReconnectPausedDeviceIds.contains(device.deviceId) else { return false }
         if !lastConnectedDeviceId.isEmpty && device.deviceId == lastConnectedDeviceId {
             return true
         }
@@ -660,6 +663,8 @@ public final class ConnectCoordinator: ObservableObject {
                     ?? ""
                 if !lostId.isEmpty && self.connectedDevice?.deviceId != lostId {
                     self.discoveredDevices.removeAll { $0.deviceId == lostId }
+                    self.consecutiveInteractFailuresByDevice.removeValue(forKey: lostId)
+                    self.autoReconnectPausedDeviceIds.remove(lostId)
                 }
             }
         }
@@ -1015,8 +1020,20 @@ public final class ConnectCoordinator: ObservableObject {
             return
         }
         let key = device.deviceId
+        let failCount = consecutiveInteractFailuresByDevice[key] ?? 0
+        if failCount >= 3 {
+            autoReconnectPausedDeviceIds.insert(key)
+            return
+        }
+        let cooldownSeconds: TimeInterval = {
+            switch failCount {
+            case 0: return 30.0
+            case 1: return 60.0
+            default: return 180.0
+            }
+        }()
         let now = Date()
-        if let last = lastAutoConnectAttemptByDevice[key], now.timeIntervalSince(last) < 25.0 {
+        if let last = lastAutoConnectAttemptByDevice[key], now.timeIntervalSince(last) < cooldownSeconds {
             return
         }
         lastAutoConnectAttemptByDevice[key] = now
@@ -1247,7 +1264,29 @@ public final class ConnectCoordinator: ObservableObject {
         }
 
         if event == "onError" {
-            connectingLockUntil = Date().addingTimeInterval(8.0)
+            let errorCode = (dataDict["error_code"] as? Int) ?? 0
+            let errorMsg = ((dataDict["error_msg"] as? String) ?? "").lowercased()
+            if errorMsg.contains("reject") || errorMsg.contains("refuse") || errorMsg.contains("deny") || errorMsg.contains("cancel") {
+                if !evDeviceId.isEmpty {
+                    autoReconnectPausedDeviceIds.insert(evDeviceId)
+                }
+                connectingLockUntil = Date().addingTimeInterval(15.0)
+                logger.log("手机端已拒绝或取消本次连接 (\(evName), code=\(errorCode), msg=\(errorMsg))，已暂停自动重连弹窗", level: "WARN", category: "Connect")
+            } else if errorCode == 2520 || errorMsg.contains("timeout") {
+                connectingLockUntil = Date().addingTimeInterval(12.0)
+                if !evDeviceId.isEmpty {
+                    let newCount = (consecutiveInteractFailuresByDevice[evDeviceId] ?? 0) + 1
+                    consecutiveInteractFailuresByDevice[evDeviceId] = newCount
+                    if newCount >= 3 {
+                        autoReconnectPausedDeviceIds.insert(evDeviceId)
+                        logger.log("连续 3 次等待手机确认超时，已暂停自动重连弹窗，避免解锁手机时反复打扰（点击「连接」或手机重连 Wi-Fi 后恢复）", level: "WARN", category: "Connect")
+                    } else {
+                        logger.log("等待手机确认连接超时 (第 \(newCount) 次, code=\(errorCode))，将延长自动重连退避间隔", level: "WARN", category: "Connect")
+                    }
+                }
+            } else {
+                connectingLockUntil = Date().addingTimeInterval(8.0)
+            }
             if connectedDevice == nil {
                 connectionState = .disconnected
                 statusBanner = "连接超时或未在手机上确认，可再次点击「连接」"
@@ -1710,32 +1749,33 @@ public final class ConnectCoordinator: ObservableObject {
                         self.handlePeerDisconnected(byUser: false)
                         return
                     }
-                    if let daemonRemote = await self.dspClient.getConnectedRemoteDevice(fallbackLocalIP: self.localIP),
-                       daemonRemote.device.deviceId == dev.deviceId {
-                        self.consecutiveDaemonDisconnectChecks = 0
-                    } else {
+                    switch await self.dspClient.queryConnectedRemoteDeviceStatus(fallbackLocalIP: self.localIP) {
+                    case .connected(let daemonDev, _):
+                        if daemonDev.deviceId == dev.deviceId {
+                            self.consecutiveDaemonDisconnectChecks = 0
+                        }
+                    case .ipcError:
+                        break
+                    case .notConnected:
                         self.consecutiveDaemonDisconnectChecks += 1
-                        if self.consecutiveDaemonDisconnectChecks >= 2 {
-                            self.logger.log("连续 2 次查询远端设备未连接，判定手机已断开", level: "WARN", category: "Connect")
+                        if self.consecutiveDaemonDisconnectChecks >= 3 {
+                            self.logger.log("连续 3 次守护进程确认远端设备未连接，判定手机已断开", level: "WARN", category: "Connect")
                             self.handlePeerDisconnected(byUser: false)
                             return
                         }
                     }
 
-                    let ip = dev.lanIP
-                    Task.detached(priority: .utility) {
-                        let rtt = MemoryTelemetry.measureICMPLatencyMs(ip: ip)
-                        await MainActor.run { [weak self] in
-                            guard let self, self.connectedDevice != nil else { return }
-                            if let rtt = rtt {
-                                self.consecutiveICMPFailures = 0
-                                self.connectedDevice?.pingLatencyMs = rtt
-                            } else {
-                                self.consecutiveICMPFailures += 1
-                                let silenceSeconds = Date().timeIntervalSince(self.lastReceivedPhonePacketAt)
-                                if self.consecutiveICMPFailures >= 3 && silenceSeconds > 8.0 {
-                                    self.logger.log("手机 \(ip) 连续 3 次 ICMP 超时且无数据包 (\(Int(silenceSeconds))s)，主动清理断链状态", level: "WARN", category: "Connect")
-                                    self.forceDisconnectWhenPhoneWiFiOff()
+                    // ICMP ping is strictly a read-only UI latency indicator (every 6s); NEVER tear down a healthy
+                    // connection when Android/ColorOS Wi-Fi Doze drops ICMP replies while the phone is locked.
+                    if self.periodicTimerTickCount % 2 == 0 {
+                        let ip = dev.lanIP
+                        Task.detached(priority: .utility) {
+                            let rtt = MemoryTelemetry.measureICMPLatencyMs(ip: ip)
+                            await MainActor.run { [weak self] in
+                                guard let self, self.connectedDevice != nil else { return }
+                                if let rtt = rtt {
+                                    self.consecutiveICMPFailures = 0
+                                    self.connectedDevice?.pingLatencyMs = rtt
                                 }
                             }
                         }
@@ -1819,22 +1859,6 @@ public final class ConnectCoordinator: ObservableObject {
         }
     }
 
-    private func forceDisconnectWhenPhoneWiFiOff() {
-        consecutiveICMPFailures = 0
-        consecutiveDaemonDisconnectChecks = 0
-        connectingLockUntil = Date().addingTimeInterval(3.0)
-        let currentType = connectedDevice?.connectType ?? 16
-        let lostId = connectedDevice?.deviceId ?? ""
-        if !lostId.isEmpty {
-            discoveredDevices.removeAll { $0.deviceId == lostId }
-        }
-        Task {
-            if dspClient.isDaemonAvailable {
-                _ = try? await dspClient.stopConnection(connectType: currentType == 0 ? 16 : currentType)
-            }
-        }
-        handlePeerDisconnected(byUser: false)
-    }
 
     private func initializeDaemonIfPresent() async {
         guard dspClient.isDaemonAvailable else { return }
@@ -1914,6 +1938,8 @@ public final class ConnectCoordinator: ObservableObject {
         lastReceivedPhonePacketAt = Date()
         consecutiveICMPFailures = 0
         consecutiveDaemonDisconnectChecks = 0
+        consecutiveInteractFailuresByDevice.removeValue(forKey: connected.deviceId)
+        autoReconnectPausedDeviceIds.remove(connected.deviceId)
         userManuallyDisconnected = false
         UserDefaults.standard.set(false, forKey: manualDisconnectDefaultsKey)
         rememberPairedDevice(connected)
@@ -2010,6 +2036,8 @@ public final class ConnectCoordinator: ObservableObject {
             connectionState = .scanning
         }
         connectingLockUntil = .distantPast
+        consecutiveInteractFailuresByDevice.removeAll()
+        autoReconnectPausedDeviceIds.removeAll()
         seedRecentDeviceAndBatteryStateFromDaemonLog()
         discovery.triggerImmediateScan()
         statusBanner = "正在搜索同一 Wi-Fi 下的手机..."
@@ -2074,6 +2102,8 @@ public final class ConnectCoordinator: ObservableObject {
         }
         userManuallyDisconnected = false
         UserDefaults.standard.set(false, forKey: manualDisconnectDefaultsKey)
+        consecutiveInteractFailuresByDevice.removeValue(forKey: device.deviceId)
+        autoReconnectPausedDeviceIds.remove(device.deviceId)
         let enriched = enrichDeviceWithKnownMetadata(device)
         rememberPairedDevice(enriched)
         await requestDspConnection(to: enriched)
@@ -2724,7 +2754,7 @@ public final class ConnectCoordinator: ObservableObject {
 
     public func exportDiagnosticLogs() {
         let stateSummary: [String: String] = [
-            "01_软件版本": "ColorDrop v1.1.2",
+            "01_软件版本": "ColorDrop v1.2.0",
             "02_连接状态": connectionState.rawValue,
             "03_当前Wi-Fi": currentSSID,
             "04_本机局域网IP": localIP,

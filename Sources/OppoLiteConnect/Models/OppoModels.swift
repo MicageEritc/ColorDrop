@@ -68,9 +68,9 @@ public struct OppoDevice: Identifiable, Hashable, Codable {
     public var formattedSystemSubtitle: String {
         if let res = screenResolution, !res.isEmpty {
             let cleanRes = res.replacingOccurrences(of: "*", with: " × ")
-            return "分辨率 \(cleanRes) · ColorDrop v1.1.2"
+            return "分辨率 \(cleanRes) · ColorDrop v1.2.0"
         }
-        return "跨屏互联协议已就绪 · ColorDrop v1.1.2"
+        return "跨屏互联协议已就绪 · ColorDrop v1.2.0"
     }
 
     public var formattedStorageCardTitle: String {
@@ -122,7 +122,7 @@ public struct OppoDevice: Identifiable, Hashable, Codable {
         ssid: String = "",
         batteryLevel: Int? = nil,
         isCharging: Bool = false,
-        systemVersion: String = "ColorOS 17 · ColorDrop v1.1.2",
+        systemVersion: String = "ColorOS 17 · ColorDrop v1.2.0",
         phoneModel: String? = nil,
         osVersionName: String? = nil,
         screenResolution: String? = nil,
@@ -708,7 +708,7 @@ public enum MemoryTelemetry {
         }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/sbin/ping")
-        task.arguments = ["-c", "1", "-W", "800", "-q", cleanIP]
+        task.arguments = ["-c", "1", "-W", "1500", "-q", cleanIP]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
